@@ -6,7 +6,10 @@ import java.util.function.Function;
 
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import org.tsdb.proto.ReplicationServiceGrpc;
 import org.tsdb.proto.TimeSeriesServiceGrpc;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -22,6 +25,7 @@ import picocli.CommandLine.Spec;
         subcommands = {
                 WriteCommand.class, QueryCommand.class, LoadCommand.class,
                 StatsCommand.class, LabelsCommand.class, FlushCommand.class,
+                ClusterStateCommand.class, PromoteCommand.class, SetLeaderCommand.class,
                 CommandLine.HelpCommand.class})
 public final class Main implements Runnable {
 
@@ -53,6 +57,18 @@ public final class Main implements Runnable {
     TimeSeriesServiceGrpc.TimeSeriesServiceBlockingStub blocking(ManagedChannel channel) {
         return TimeSeriesServiceGrpc.newBlockingStub(channel)
                 .withDeadlineAfter(TimeArgs.durationMs(timeout), TimeUnit.MILLISECONDS);
+    }
+
+    ReplicationServiceGrpc.ReplicationServiceBlockingStub replication(ManagedChannel channel) {
+        return ReplicationServiceGrpc.newBlockingStub(channel)
+                .withDeadlineAfter(TimeArgs.durationMs(timeout), TimeUnit.MILLISECONDS);
+    }
+
+    static String leaderAddr(StatusRuntimeException error) {
+        if (error.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) return null;
+        Metadata trailers = Status.trailersFromThrowable(error);
+        if (trailers == null) return null;
+        return trailers.get(Metadata.Key.of("leader-addr", Metadata.ASCII_STRING_MARSHALLER));
     }
 
     static void close(ManagedChannel channel) {

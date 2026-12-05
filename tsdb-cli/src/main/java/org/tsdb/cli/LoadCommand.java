@@ -105,8 +105,22 @@ final class LoadCommand implements Callable<Integer> {
         }, "tsdb-cli-load-stop");
         Runtime.getRuntime().addShutdownHook(hook);
         ManagedChannel channel = root.channel();
+        long firstTick = 0;
+        WriteRequest retryRequest = null;
+        int redirects = 0;
         try {
-            return stream(gen, protoLabels, ticks, out, channel);
+            while (true) {
+                try {
+                    return stream(gen, protoLabels, ticks, out, channel, firstTick, retryRequest);
+                } catch (Redirect redirect) {
+                    if (redirects++ > 0) throw redirect.error;
+                    Main.close(channel);
+                    channel = Main.channels.apply(redirect.leaderAddr);
+                    root.addr = redirect.leaderAddr;
+                    firstTick = redirect.tick;
+                    retryRequest = redirect.request;
+                }
+            }
         } finally {
             Main.close(channel);
             finished.countDown();
@@ -119,7 +133,8 @@ final class LoadCommand implements Callable<Integer> {
     }
 
     private int stream(MetricsGenerator gen, List<List<org.tsdb.proto.Label>> protoLabels, long ticks,
-                       PrintWriter out, ManagedChannel channel) throws InterruptedException {
+                       PrintWriter out, ManagedChannel channel, long firstTick, WriteRequest pending)
+            throws InterruptedException {
         Flow flow = new Flow();
         TimeSeriesServiceGrpc.newStub(channel).writeStream(flow);
         ClientCallStreamObserver<WriteRequest> call = flow.call;
@@ -127,8 +142,11 @@ final class LoadCommand implements Callable<Integer> {
         long t0 = System.nanoTime();
         long lastProgress = t0;
         long sent = 0;
-        for (long tick = 0; tick < ticks && !stopping && flow.error == null; tick++) {
-            long ts = gen.nextTimestamp();
+        long retryTick = firstTick;
+        WriteRequest lastRequest = pending;
+        for (long tick = firstTick; tick < ticks && !stopping && flow.error == null; tick++) {
+            retryTick = tick;
+            long ts = pending == null ? gen.nextTimestamp() : 0;
             // реальное время: ждём, пока часы дойдут до ts; короткими шагами, чтобы Ctrl-C срабатывал сразу
             while (!fast && !stopping && System.currentTimeMillis() < ts) {
                 Thread.sleep(Math.max(1, Math.min(200, ts - System.currentTimeMillis())));
@@ -136,7 +154,9 @@ final class LoadCommand implements Callable<Integer> {
             if (stopping) {
                 break;
             }
-            WriteRequest request = toRequest(gen.nextTick(), protoLabels);
+            WriteRequest request = pending == null ? toRequest(gen.nextTick(), protoLabels) : pending;
+            pending = null;
+            lastRequest = request;
             if (!flow.awaitReady()) {
                 break;
             }
@@ -153,7 +173,13 @@ final class LoadCommand implements Callable<Integer> {
         }
         flow.done.await(30, TimeUnit.SECONDS);
         if (flow.error != null) {
-            throw flow.error instanceof StatusRuntimeException s ? s : Status.fromThrowable(flow.error).asRuntimeException();
+            StatusRuntimeException error = flow.error instanceof StatusRuntimeException status
+                    ? status : Status.fromThrowable(flow.error).asRuntimeException();
+            String leader = Main.leaderAddr(error);
+            if (leader != null && !leader.isBlank() && lastRequest != null) {
+                throw new Redirect(error, leader, retryTick, lastRequest);
+            }
+            throw error;
         }
         WriteResponse r = flow.response;
         out.printf("sent %,d points in %.1f s (%,.0f/s); accepted %,d, rejected %,d%n",
@@ -180,6 +206,22 @@ final class LoadCommand implements Callable<Integer> {
 
     private static double seconds(long t0) {
         return Math.max(1e-3, (System.nanoTime() - t0) / 1e9);
+    }
+
+    private static final class Redirect extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final StatusRuntimeException error;
+        final String leaderAddr;
+        final long tick;
+        final WriteRequest request;
+
+        Redirect(StatusRuntimeException error, String leaderAddr, long tick, WriteRequest request) {
+            super(error);
+            this.error = error;
+            this.leaderAddr = leaderAddr;
+            this.tick = tick;
+            this.request = request;
+        }
     }
 
     // Ответ сервера + backpressure: onNext только когда транспорт готов принять (isReady),

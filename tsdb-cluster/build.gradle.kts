@@ -6,4 +6,9 @@ plugins {
 dependencies {
     api(project(":tsdb-core"))
     api(project(":tsdb-proto"))
+    api(libs.jackson.databind)
+    implementation(libs.jackson.dataformat.yaml)
+    implementation(libs.grpc.netty.shaded)
+
+    testImplementation(libs.grpc.inprocess)
 }

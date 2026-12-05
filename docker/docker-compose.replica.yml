@@ -1,0 +1,70 @@
+name: tsdb-replica
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  image: tsdb-server:latest
+  environment: &node-env
+    TSDB_WAL_SYNC_INTERVAL_MS: "100"
+    TSDB_COMPACTION_INTERVAL_MS: "60000"
+    TSDB_REPLICATION_MODE: "${TSDB_REPLICATION_MODE:-async}"
+    TSDB_REPLICATION_MIN_ACKS: "${TSDB_REPLICATION_MIN_ACKS:-1}"
+    TSDB_REPLICATION_ACK_TIMEOUT_MS: "2000"
+    TSDB_PEERS: "n1=n1:2222,n2=n2:2222,n3=n3:2222"
+    TSDB_AUTO_ELECTION: "${TSDB_AUTO_ELECTION:-false}"
+    TSDB_ELECTION_FAILURE_TIMEOUT_MS: "5000"
+    TSDB_ELECTION_POLL_INTERVAL_MS: "500"
+  stop_grace_period: 15s
+  restart: unless-stopped
+
+services:
+  n1:
+    <<: *node
+    ports:
+      - "127.0.0.1:2222:2222"
+    environment:
+      <<: *node-env
+      TSDB_NODE_ID: "n1"
+      TSDB_ROLE: "leader"
+      TSDB_LISTEN: "0.0.0.0:2222"
+      TSDB_LEADER_ADDR: "n1:2222"
+    volumes:
+      - n1-data:/data
+
+  n2:
+    <<: *node
+    ports:
+      - "127.0.0.1:2223:2222"
+    environment:
+      <<: *node-env
+      TSDB_NODE_ID: "n2"
+      TSDB_ROLE: "follower"
+      TSDB_LISTEN: "0.0.0.0:2222"
+      TSDB_LEADER_ADDR: "n1:2222"
+    volumes:
+      - n2-data:/data
+    depends_on:
+      n1:
+        condition: service_healthy
+
+  n3:
+    <<: *node
+    ports:
+      - "127.0.0.1:2224:2222"
+    environment:
+      <<: *node-env
+      TSDB_NODE_ID: "n3"
+      TSDB_ROLE: "follower"
+      TSDB_LISTEN: "0.0.0.0:2222"
+      TSDB_LEADER_ADDR: "n1:2222"
+    volumes:
+      - n3-data:/data
+    depends_on:
+      n1:
+        condition: service_healthy
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
