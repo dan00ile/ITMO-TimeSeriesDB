@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Objects;
 import org.tsdb.wal.WalPosition;
 
-/** Доменная часть Promote/GetClusterState. gRPC handlers и AtomicReference<Role> принадлежат C. */
+/** Доменная часть Promote/GetClusterState. gRPC handlers и AtomicReference принадлежат C. */
 public final class ClusterController {
     private final FollowerLoop follower;
     private final Runnable becomeLeader;
