@@ -167,6 +167,59 @@ flowchart LR
 `host` в дашборде берётся запросом `query_result(count by (host) (cpu_usage))`. И любой селектор
 должен содержать хотя бы одно `=` (обычно имя метрики): `{__name__=~"cpu.*"}` БД отклонит.
 
+## Лаба 4: репликация
+
+Кластер включается, если задан `TSDB_NODE_ID`. Без него сервер работает как раньше, в одиночном режиме.
+
+```
+cd docker
+docker compose -f docker-compose.replica.yml up -d --build
+# n1: localhost:2222 (leader), n2: localhost:2223, n3: localhost:2224 (followers)
+
+tsdb-cli --addr localhost:2222 write 'cpu_usage{host="web-1"}' 0.42
+tsdb-cli --addr localhost:2224 query 'cpu_usage{host="web-1"}' --start -1h
+tsdb-cli --addr localhost:2222 cluster-state
+```
+
+Запись на фолловер возвращает `FAILED_PRECONDITION` и metadata `leader-addr`; CLI `write` и `load`
+один раз повторяют запрос на этом адресе. Чтение доступно на любом узле, но фолловер может отставать.
+`cluster-state` показывает подключение, применённую WAL-позицию и `lag_ms`.
+
+Режим `TSDB_REPLICATION_MODE=async` подтверждает запись после локального WAL: если лидер сразу умрёт,
+последние записи могут отсутствовать на фолловерах. `semi-sync` ждёт `TSDB_REPLICATION_MIN_ACKS`
+подтверждений не дольше `TSDB_REPLICATION_ACK_TIMEOUT_MS`. При таймауте клиент получает
+`DEADLINE_EXCEEDED`, но запись уже остаётся в WAL лидера и реплицируется позже; её повтор может быть
+отклонён как out-of-order.
+
+Ручной failover (старого лидера перед этим обязательно останавливаем):
+
+```
+docker compose -f docker-compose.replica.yml stop n1
+tsdb-cli --addr localhost:2223 promote
+tsdb-cli --addr localhost:2224 set-leader --leader-id n2 --leader-addr n2:2222
+tsdb-cli --addr localhost:2223 write 'cpu_usage{host="web-1"}' 0.43
+```
+
+Не подтверждённые старым лидером записи теряются. Вернувшийся старый лидер нельзя запускать с ролью
+`leader`: его нужно перевести в `follower` и переключить на нового лидера. После смены лидера фолловер
+повторно читает WAL нового лидера с начала, а дубли точек пропускает. Если нужный WAL уже удалён,
+требуется ручное копирование каталога данных; автоматический snapshot/full resync не реализован.
+
+### Автоматический выбор лидера
+
+Включается `TSDB_AUTO_ELECTION=true` и требует минимум три записи в `TSDB_PEERS`
+(`n1=n1:2222,n2=n2:2222,n3=n3:2222`). После `TSDB_ELECTION_FAILURE_TIMEOUT_MS` недоступности лидера
+узлы опрашивают друг друга каждые `TSDB_ELECTION_POLL_INTERVAL_MS`. При доступном большинстве выбирается
+узел с наибольшей применённой позицией; при равенстве — с наименьшим `node_id`. Остальные получают
+`SetLeader` и переподключаются.
+
+Это учебный best-effort вариант из задания, не Raft: нет согласованных сроков, fencing и защиты от всех
+сетевых разделений. Старый лидер может продолжать принимать записи в своей части сети, поэтому split-brain
+всё ещё возможен. Для производственного автоматического failover нужен Raft/ZooKeeper и fencing.
+
+Конфигурацию можно также хранить в YAML (`TSDB_NODE_CONFIG=/path/node.yaml`): поля `node_id`, `role`,
+`listen`, `leader_addr`, `replication`, `peers`, `election`. Переменные `TSDB_*` имеют приоритет над файлом.
+
 ## Пакеты и владельцы
 
 | Пакет | Что внутри | Владелец |

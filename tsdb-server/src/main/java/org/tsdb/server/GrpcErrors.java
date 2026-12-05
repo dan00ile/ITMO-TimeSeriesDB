@@ -14,6 +14,10 @@ public final class GrpcErrors {
     }
 
     public static StatusRuntimeException toStatus(Throwable error) {
+        if (error instanceof StatusRuntimeException status) {
+            return status;
+        }
+
         if (error instanceof IllegalArgumentException) {
             return Status.INVALID_ARGUMENT
                     .withDescription(error.getMessage())

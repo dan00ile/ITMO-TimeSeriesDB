@@ -12,6 +12,7 @@ dependencies {
 
     // сквозные тесты: команды CLI против настоящего TimeSeriesServiceImpl в той же JVM
     testImplementation(project(":tsdb-server"))
+    testImplementation(project(":tsdb-cluster"))
     testImplementation(libs.grpc.inprocess)
 }
 

@@ -2,6 +2,8 @@
 package org.tsdb.server;
 
 import java.io.IOException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import io.grpc.Server;
@@ -12,7 +14,10 @@ import io.grpc.health.v1.HealthCheckResponse;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.tsdb.db.TimeSeriesDB;
+import org.tsdb.cluster.ClusterRuntime;
+import org.tsdb.cluster.NodeConfig;
+import org.tsdb.cluster.ReplicationServiceImpl;
+import org.tsdb.db.LocalTimeSeriesDB;
 import org.tsdb.server.prometheus.PrometheusHttpServer;
 
 public final class Main {
@@ -28,24 +33,33 @@ public final class Main {
     public static void main(String[] args)
             throws IOException, InterruptedException {
 
-        // Загружаем конфигурацию сервера
+        NodeConfig nodeConfig = NodeConfig.fromEnv();
         ServerConfig cfg = ServerConfig.fromEnv();
+        String explicitPort = System.getenv("TSDB_PORT");
+        if (nodeConfig.enabled() && (explicitPort == null || explicitPort.isBlank())) {
+            cfg = cfg.withPort(nodeConfig.listenPort());
+        }
 
-        // Открываем базу данных
-        TimeSeriesDB db = TimeSeriesDB.open(cfg.toDbOptions());
+        LocalTimeSeriesDB db = LocalTimeSeriesDB.open(cfg.toDbOptions());
+        ClusterRuntime cluster = new ClusterRuntime(nodeConfig, db);
 
-        // Создаём сервис проверки состояния сервера
         HealthStatusManager health = new HealthStatusManager();
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
-        // Создаём и запускаем gRPC-сервер
-        Server server = ServerBuilder.forPort(cfg.port())
-                .addService(new TimeSeriesServiceImpl(db))
+        ServerBuilder<?> serverBuilder = ServerBuilder.forPort(cfg.port())
+                .addService(new TimeSeriesServiceImpl(db, cluster));
+        if (nodeConfig.enabled()) {
+            serverBuilder.addService(new ReplicationServiceImpl(cluster));
+        }
+        Server server = serverBuilder
                 .addService(health.getHealthService())
                 .addService(ProtoReflectionService.newInstance())
                 .intercept(new SlowRequestInterceptor())
                 .maxInboundMessageSize(MAX_MESSAGE_BYTES)
+                .executor(executor)
                 .build()
                 .start();
+        cluster.start();
 
         // Сервер готов принимать запросы
         health.setStatus(
@@ -88,7 +102,8 @@ public final class Main {
                 server.shutdownNow();
                 Thread.currentThread().interrupt();
             } finally {
-                // Закрываем БД и синхронизируем WAL
+                cluster.close();
+                executor.shutdownNow();
                 db.close();
             }
 

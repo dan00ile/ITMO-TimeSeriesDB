@@ -44,6 +44,7 @@ import org.tsdb.wal.CorruptedWalException;
 import org.tsdb.wal.SampleEntry;
 import org.tsdb.wal.Wal;
 import org.tsdb.wal.WalRecord;
+import org.tsdb.wal.WalPosition;
 
 /**
  * Одноузловая БД: связывает слои и держит порядок «WAL раньше памяти». Сама не сжимает,
@@ -122,19 +123,80 @@ public final class LocalTimeSeriesDB implements TimeSeriesDB {
         return paths;
     }
 
+    /** Максимальный timestamp в head и восстановленных блоках; для пустой БД — Long.MIN_VALUE. */
+    public long maxTimestamp() {
+        lock.readLock().lock();
+        try {
+            checkOpen();
+            return Math.max(head.maxTime(), blocksMaxTime);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Возвращает WAL текущей базы.
+     *
+     * Только для внутренних механизмов репликации.
+     * Вызывающий код не должен закрывать этот WAL.
+     *
+     * Журнал для репликации: лидер читает его через readFrom, фолловер дописывает
+     * полученные записи перед applyRecord. После close — IllegalStateException.
+     */
+    public Wal wal() {
+        lock.readLock().lock();
+        try {
+            checkOpen();
+            return wal;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
     @Override
     public void append(Labels labels, long timestamp, double value) {
         appendBatch(List.of(new SampleInput(labels, timestamp, value)));
     }
 
+
     @Override
     public void appendBatch(List<SampleInput> batch) {
+        appendBatchInternal(batch);
+    }
+
+    /**
+     * Записывает пакет точек и возвращает позицию
+     * последней WAL-записи этого пакета.
+     *
+     * Используется лидером для ожидания Ack в semi-sync.
+     *
+     * @throws IllegalArgumentException если пакет пустой
+     */
+    public WalPosition appendBatchAt(List<SampleInput> batch) {
         Objects.requireNonNull(batch, "batch");
+
+        if (batch.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Cannot return WAL position for an empty batch");
+        }
+
+        return appendBatchInternal(batch);
+    }
+
+    /**
+     * Общая реализация записи для appendBatch
+     * и appendBatchAt.
+     */
+    private WalPosition appendBatchInternal(List<SampleInput> batch) {
+        Objects.requireNonNull(batch, "batch");
+
         lock.writeLock().lock();
         try {
             checkOpen();
+
             List<SampleEntry> entries = new ArrayList<>();
             RuntimeException error = null;
+
             for (SampleInput input : batch) {
                 try {
                     entries.add(prepare(input));
@@ -143,22 +205,31 @@ public final class LocalTimeSeriesDB implements TimeSeriesDB {
                     break;
                 }
             }
+
+            WalPosition position = null;
+
             if (!entries.isEmpty()) {
-                wal.append(new WalRecord.Samples(entries));
+                position = wal.append(new WalRecord.Samples(entries));
+
                 if (options.walSyncIntervalMs() == 0) {
                     wal.sync();
                 }
+
                 for (SampleEntry e : entries) {
                     head.append(e.seriesId(), e.timestamp(), e.value());
                 }
             }
+
             if (error != null) {
                 throw error;
             }
+
+            return position;
         } finally {
             lock.writeLock().unlock();
         }
     }
+
 
     @Override
     public QueryResult query(Query query) {
@@ -360,7 +431,53 @@ public final class LocalTimeSeriesDB implements TimeSeriesDB {
     }
 
     private void replayWal() {
-        wal.replay(record -> {
+        wal.replay(this::applyRecord);
+    }
+
+    /**
+     * Только для репликации: проверяет запись до помещения в локальный WAL, не меняя память.
+     * Фолловер должен оставаться единственным писателем между проверкой и applyRecord;
+     * promote обязан сначала остановить его поток.
+     */
+    public void validateRecord(WalRecord record) {
+        Objects.requireNonNull(record, "record");
+        lock.readLock().lock();
+        try {
+            checkOpen();
+            switch (record) {
+                case WalRecord.SeriesCreated created -> {
+                    OptionalLong known = head.registry().get(created.labels());
+                    var existing = head.registry().labels(created.id());
+                    if (created.id() <= 0
+                            || (known.isPresent() && known.getAsLong() != created.id())
+                            || (existing.isPresent() && !existing.get().equals(created.labels()))) {
+                        throw new CorruptedWalException("conflicting or invalid series id " + created.id());
+                    }
+                }
+                case WalRecord.Samples samples -> {
+                    for (SampleEntry entry : samples.entries()) {
+                        if (head.registry().labels(entry.seriesId()).isEmpty()) {
+                            throw new CorruptedWalException("sample of unknown series " + entry.seriesId());
+                        }
+                    }
+                }
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Применяет запись журнала к head, не записывая её в собственный WAL, — только
+     * для репликации: фолловер сохраняет запись в свой WAL сам (wal().append) и применяет
+     * её тем же кодом, что и replay при старте. Дубли SeriesCreated идемпотентны, точки
+     * не новее последней пропускаются; неизвестная серия или конфликт id — CorruptedWalException.
+     */
+    public void applyRecord(WalRecord record) {
+        Objects.requireNonNull(record, "record");
+        lock.writeLock().lock();
+        try {
+            checkOpen();
             switch (record) {
                 case WalRecord.SeriesCreated created -> restoreSeries(created.id(), created.labels());
                 case WalRecord.Samples samples -> {
@@ -369,7 +486,9 @@ public final class LocalTimeSeriesDB implements TimeSeriesDB {
                     }
                 }
             }
-        });
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     // Серия получает ровно id из журнала: после truncateBefore первые SeriesCreated уже удалены
