@@ -51,6 +51,11 @@ public record ServerConfig(
                 readInt(env, "TSDB_HTTP_PORT", 0));
     }
 
+    public ServerConfig withPort(int newPort) {
+        return new ServerConfig(newPort, dataDir, blockRangeMs, retentionMs,
+                walSyncIntervalMs, compactionIntervalMs, httpPort);
+    }
+
     public DbOptions toDbOptions() {
         return DbOptions.builder(dataDir)
                 .blockRangeMs(blockRangeMs)

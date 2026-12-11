@@ -1,8 +1,15 @@
 
 package org.tsdb.server;
 
+import io.grpc.Metadata;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.util.List;
 
+import org.tsdb.cluster.ClusterRuntime;
+import org.tsdb.cluster.ReplicationConfig;
+import org.tsdb.db.LocalTimeSeriesDB;
+import org.tsdb.db.SampleInput;
 import org.tsdb.db.TimeSeriesDB;
 import org.tsdb.model.Labels;
 import org.tsdb.model.OutOfOrderSampleException;
@@ -11,18 +18,36 @@ import org.tsdb.proto.TimeSeries;
 import org.tsdb.proto.TimeSeriesServiceGrpc;
 import org.tsdb.proto.WriteRequest;
 import org.tsdb.proto.WriteResponse;
+import org.tsdb.wal.WalPosition;
 
 public final class TimeSeriesServiceImpl
         extends TimeSeriesServiceGrpc.TimeSeriesServiceImplBase {
 
+    public static final Metadata.Key<String> LEADER_ADDR =
+            Metadata.Key.of("leader-addr", Metadata.ASCII_STRING_MARSHALLER);
+
     private final TimeSeriesDB db;
+    private final LocalTimeSeriesDB localDb;
+    private final ClusterRuntime cluster;
 
     public TimeSeriesServiceImpl(TimeSeriesDB db) {
-        this.db = java.util.Objects.requireNonNull(db);
+        this(db, db instanceof LocalTimeSeriesDB local ? local : null, null);
+    }
+
+    public TimeSeriesServiceImpl(LocalTimeSeriesDB db, ClusterRuntime cluster) {
+        this(db, db, java.util.Objects.requireNonNull(cluster, "cluster"));
+    }
+
+    private TimeSeriesServiceImpl(TimeSeriesDB db, LocalTimeSeriesDB localDb, ClusterRuntime cluster) {
+        this.db = java.util.Objects.requireNonNull(db, "db");
+        this.localDb = localDb;
+        this.cluster = cluster;
     }
 
 
     private void writeAll(WriteRequest request, WriteCounters counters) {
+        requireLeader();
+        WalPosition lastPosition = null;
 
         for (TimeSeries series : request.getSeriesList()) {
 
@@ -37,11 +62,13 @@ public final class TimeSeriesServiceImpl
 
             for (org.tsdb.proto.Sample sample : series.getSamplesList()) {
                 try {
-                    db.append(
-                            labels,
-                            sample.getTimestampMs(),
-                            sample.getValue()
-                    );
+                    requireLeader();
+                    if (cluster == null) {
+                        db.append(labels, sample.getTimestampMs(), sample.getValue());
+                    } else {
+                        lastPosition = localDb.appendBatchAt(List.of(new SampleInput(
+                                labels, sample.getTimestampMs(), sample.getValue())));
+                    }
 
                     counters.accepted();
 
@@ -49,6 +76,31 @@ public final class TimeSeriesServiceImpl
                     counters.rejected(e.getMessage());
                 }
             }
+        }
+        awaitReplication(lastPosition);
+    }
+
+    private void requireLeader() {
+        if (cluster != null && cluster.config().enabled() && !cluster.isLeader()) {
+            Metadata trailers = new Metadata();
+            trailers.put(LEADER_ADDR, cluster.leaderAddr());
+            throw Status.FAILED_PRECONDITION.withDescription("not a leader").asRuntimeException(trailers);
+        }
+    }
+
+    private void awaitReplication(WalPosition position) {
+        if (cluster == null || position == null
+                || cluster.config().replication().mode() != ReplicationConfig.Mode.SEMI_SYNC) return;
+        ReplicationConfig config = cluster.config().replication();
+        try {
+            if (!cluster.hub().awaitAcks(position, config.minAcks(), config.ackTimeoutMs())) {
+                throw Status.DEADLINE_EXCEEDED.withDescription("replication acknowledgement timeout")
+                        .asRuntimeException();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw Status.CANCELLED.withDescription("interrupted while waiting for replication")
+                    .asRuntimeException();
         }
     }
 
