@@ -1,14 +1,13 @@
-package org.tsdb.testing;
+package org.tsdb.encoding;
 
 import java.util.ArrayList;
 import java.util.List;
 
-import org.tsdb.encoding.Chunk;
-import org.tsdb.encoding.ChunkEncoding;
-import org.tsdb.encoding.SampleIterator;
 import org.tsdb.model.Sample;
 
-// Chunk без сжатия: точки просто лежат в списке. Пустым не бывает.
+// Chunk без сжатия: точки просто лежат в списке, по возрастанию ts. Пустым не бывает.
+// Нужен там, где точки уже распакованы и перекодировать их в Gorilla незачем: ответ шарда в роутере
+// (RemoteQueryable), тестовые заглушки head и блоков. encoding() формально GORILLA_XOR, bytes() пустой.
 public record ListChunk(List<Sample> samples) implements Chunk {
 
     public ListChunk {
