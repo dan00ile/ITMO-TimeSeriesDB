@@ -6,6 +6,7 @@ plugins {
 dependencies {
     implementation(project(":tsdb-core"))
     implementation(project(":tsdb-proto"))
+    implementation(project(":tsdb-cluster"))
     implementation(libs.grpc.netty.shaded)
     implementation(libs.grpc.services)
     implementation(libs.slf4j.api)

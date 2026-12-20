@@ -4,6 +4,7 @@ import java.io.PrintWriter;
 import java.util.concurrent.Callable;
 
 import io.grpc.ManagedChannel;
+import io.grpc.StatusRuntimeException;
 import org.tsdb.model.Labels;
 import org.tsdb.model.SelectorParser;
 import org.tsdb.proto.TimeSeries;
@@ -47,7 +48,16 @@ final class WriteCommand implements Callable<Integer> {
 
         ManagedChannel channel = root.channel();
         try {
-            WriteResponse response = root.blocking(channel).write(request);
+            WriteResponse response;
+            try {
+                response = root.blocking(channel).write(request);
+            } catch (StatusRuntimeException e) {
+                String leader = Main.leaderAddr(e);
+                if (leader == null || leader.isBlank()) throw e;
+                Main.close(channel);
+                channel = Main.channels.apply(leader);
+                response = root.blocking(channel).write(request);
+            }
             PrintWriter out = spec.commandLine().getOut();
             out.printf("accepted %d, rejected %d%n", response.getAccepted(), response.getRejected());
             response.getErrorsList().forEach(e -> out.println("  " + e));
