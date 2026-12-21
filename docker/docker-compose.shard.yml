@@ -1,0 +1,57 @@
+name: tsdb-shard
+
+x-node: &node
+  image: tsdb-shard:local
+  stop_grace_period: 15s
+
+services:
+  router:
+    <<: *node
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    entrypoint: ["java", "-cp", "/app/lib/*", "org.tsdb.cluster.RouterMain", "/app/router.yml"]
+    ports: ["127.0.0.1:2222:2222"]
+    volumes:
+      - ./router.yml:/app/router.yml:ro
+    depends_on:
+      shard0-n1:
+        condition: service_healthy
+      shard1-n1:
+        condition: service_healthy
+      shard2-n1:
+        condition: service_healthy
+
+  shard0-n1:
+    <<: *node
+    environment: &replication
+      TSDB_NODE_ID: shard0-n1
+      TSDB_ROLE: leader
+      TSDB_LEADER_ADDR: shard0-n1:2222
+      TSDB_PEERS: shard0-n1=shard0-n1:2222,shard0-n2=shard0-n2:2222
+    volumes: [s0-leader:/data]
+
+  shard0-n2:
+    <<: *node
+    environment:
+      <<: *replication
+      TSDB_NODE_ID: shard0-n2
+      TSDB_ROLE: follower
+    volumes: [s0-replica:/data]
+    depends_on:
+      shard0-n1:
+        condition: service_healthy
+
+  shard1-n1:
+    <<: *node
+    volumes: [s1:/data]
+
+  shard2-n1:
+    <<: *node
+    volumes: [s2:/data]
+
+volumes:
+  s0-leader:
+  s0-replica:
+  s1:
+  s2:

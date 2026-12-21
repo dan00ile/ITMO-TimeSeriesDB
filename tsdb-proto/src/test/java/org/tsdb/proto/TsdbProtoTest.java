@@ -44,7 +44,8 @@ class TsdbProtoTest {
                 .collect(Collectors.toSet());
 
         assertEquals("tsdb.v1.TimeSeriesService", service.getName());
-        assertEquals(Set.of("Write", "WriteStream", "Query", "LabelNames", "LabelValues", "Flush", "GetStats"),
+        assertEquals(Set.of("Write", "WriteStream", "Query", "LabelNames", "LabelValues", "Flush",
+                "Compact", "DeleteBefore", "GetStats"),
                 methods);
         assertEquals(MethodDescriptor.MethodType.CLIENT_STREAMING,
                 TimeSeriesServiceGrpc.getWriteStreamMethod().getType());

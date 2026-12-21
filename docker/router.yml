@@ -1,0 +1,12 @@
+shards:
+  - id: s0
+    leader: shard0-n1:2222
+    replicas: [shard0-n2:2222]
+  - id: s1
+    leader: shard1-n1:2222
+  - id: s2
+    leader: shard2-n1:2222
+ring:
+  virtual_nodes: 128
+read_from_replicas: false
+query_timeout_ms: 5000

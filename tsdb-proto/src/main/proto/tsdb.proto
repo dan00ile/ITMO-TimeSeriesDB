@@ -47,6 +47,7 @@ message LabelNamesRequest   {}
 message LabelNamesResponse  { repeated string names = 1; }
 
 message Empty {}
+message DeleteBeforeRequest { int64 timestamp_ms = 1; }
 message Stats { uint64 series = 1; uint64 blocks = 2; uint64 head_samples = 3; uint64 disk_bytes = 4; }
 
 service TimeSeriesService {
@@ -56,6 +57,8 @@ service TimeSeriesService {
   rpc LabelNames  (LabelNamesRequest)   returns (LabelNamesResponse);
   rpc LabelValues (LabelValuesRequest)  returns (LabelValuesResponse);
   rpc Flush       (Empty)               returns (Empty);          // админ
+  rpc Compact     (Empty)               returns (Empty);
+  rpc DeleteBefore(DeleteBeforeRequest) returns (Empty);
   rpc GetStats    (Empty)               returns (Stats);
 }
 

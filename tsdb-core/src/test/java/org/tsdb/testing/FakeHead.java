@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 
+import org.tsdb.encoding.ListChunk;
 import org.tsdb.encoding.Chunk;
 import org.tsdb.head.Head;
 import org.tsdb.head.HeadSnapshot;
