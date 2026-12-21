@@ -2,6 +2,7 @@
 package org.tsdb.server;
 
 import org.junit.jupiter.api.Test;
+import org.tsdb.cluster.router.WriteCounters;
 import org.tsdb.proto.WriteResponse;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;

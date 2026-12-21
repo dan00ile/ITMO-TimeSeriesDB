@@ -1,24 +1,17 @@
-
 package org.tsdb.server;
 
 import io.grpc.Metadata;
-import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
-import java.util.List;
-
+import java.util.Objects;
 import org.tsdb.cluster.ClusterRuntime;
-import org.tsdb.cluster.ReplicationConfig;
+import org.tsdb.cluster.router.WriteHandler;
 import org.tsdb.db.LocalTimeSeriesDB;
-import org.tsdb.db.SampleInput;
 import org.tsdb.db.TimeSeriesDB;
-import org.tsdb.model.Labels;
-import org.tsdb.model.OutOfOrderSampleException;
-
-import org.tsdb.proto.TimeSeries;
+import org.tsdb.proto.DeleteBeforeRequest;
+import org.tsdb.proto.Empty;
 import org.tsdb.proto.TimeSeriesServiceGrpc;
 import org.tsdb.proto.WriteRequest;
 import org.tsdb.proto.WriteResponse;
-import org.tsdb.wal.WalPosition;
 
 public final class TimeSeriesServiceImpl
         extends TimeSeriesServiceGrpc.TimeSeriesServiceImplBase {
@@ -27,84 +20,20 @@ public final class TimeSeriesServiceImpl
             Metadata.Key.of("leader-addr", Metadata.ASCII_STRING_MARSHALLER);
 
     private final TimeSeriesDB db;
-    private final LocalTimeSeriesDB localDb;
-    private final ClusterRuntime cluster;
+    private final WriteHandler writes;
 
     public TimeSeriesServiceImpl(TimeSeriesDB db) {
-        this(db, db instanceof LocalTimeSeriesDB local ? local : null, null);
+        this(db, new LocalWriteHandler(db, null));
     }
 
     public TimeSeriesServiceImpl(LocalTimeSeriesDB db, ClusterRuntime cluster) {
-        this(db, db, java.util.Objects.requireNonNull(cluster, "cluster"));
+        this(db, new LocalWriteHandler(db, Objects.requireNonNull(cluster)));
     }
 
-    private TimeSeriesServiceImpl(TimeSeriesDB db, LocalTimeSeriesDB localDb, ClusterRuntime cluster) {
-        this.db = java.util.Objects.requireNonNull(db, "db");
-        this.localDb = localDb;
-        this.cluster = cluster;
+    public TimeSeriesServiceImpl(TimeSeriesDB db, WriteHandler writes) {
+        this.db = Objects.requireNonNull(db);
+        this.writes = Objects.requireNonNull(writes);
     }
-
-
-    private void writeAll(WriteRequest request, WriteCounters counters) {
-        requireLeader();
-        WalPosition lastPosition = null;
-
-        for (TimeSeries series : request.getSeriesList()) {
-
-            Labels labels =
-                    ProtoMapper.toModelLabels(series.getLabelsList());
-
-            if (labels.metric().isEmpty()
-                    || labels.metric().orElseThrow().isBlank()) {
-                throw new IllegalArgumentException(
-                        "Missing metric name (__name__)");
-            }
-
-            for (org.tsdb.proto.Sample sample : series.getSamplesList()) {
-                try {
-                    requireLeader();
-                    if (cluster == null) {
-                        db.append(labels, sample.getTimestampMs(), sample.getValue());
-                    } else {
-                        lastPosition = localDb.appendBatchAt(List.of(new SampleInput(
-                                labels, sample.getTimestampMs(), sample.getValue())));
-                    }
-
-                    counters.accepted();
-
-                } catch (OutOfOrderSampleException e) {
-                    counters.rejected(e.getMessage());
-                }
-            }
-        }
-        awaitReplication(lastPosition);
-    }
-
-    private void requireLeader() {
-        if (cluster != null && cluster.config().enabled() && !cluster.isLeader()) {
-            Metadata trailers = new Metadata();
-            trailers.put(LEADER_ADDR, cluster.leaderAddr());
-            throw Status.FAILED_PRECONDITION.withDescription("not a leader").asRuntimeException(trailers);
-        }
-    }
-
-    private void awaitReplication(WalPosition position) {
-        if (cluster == null || position == null
-                || cluster.config().replication().mode() != ReplicationConfig.Mode.SEMI_SYNC) return;
-        ReplicationConfig config = cluster.config().replication();
-        try {
-            if (!cluster.hub().awaitAcks(position, config.minAcks(), config.ackTimeoutMs())) {
-                throw Status.DEADLINE_EXCEEDED.withDescription("replication acknowledgement timeout")
-                        .asRuntimeException();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw Status.CANCELLED.withDescription("interrupted while waiting for replication")
-                    .asRuntimeException();
-        }
-    }
-
-
 
     @Override
     public void write(
@@ -112,11 +41,7 @@ public final class TimeSeriesServiceImpl
             StreamObserver<WriteResponse> responseObserver) {
 
         try {
-            WriteCounters counters = new WriteCounters();
-
-            writeAll(request, counters);
-
-            responseObserver.onNext(counters.toResponse());
+            responseObserver.onNext(writes.write(request));
             responseObserver.onCompleted();
 
         } catch (RuntimeException e) {
@@ -130,7 +55,7 @@ public final class TimeSeriesServiceImpl
     public StreamObserver<WriteRequest> writeStream(
             StreamObserver<WriteResponse> responseObserver) {
 
-        WriteCounters counters = new WriteCounters();
+        WriteHandler.Stream stream = writes.openStream();
 
         return new StreamObserver<>() {
 
@@ -143,18 +68,18 @@ public final class TimeSeriesServiceImpl
                 }
 
                 try {
-                    writeAll(request, counters);
+                    stream.send(request);
                 } catch (RuntimeException e) {
                     terminated = true;
+                    stream.cancel(e);
                     responseObserver.onError(GrpcErrors.toStatus(e));
                 }
             }
 
             @Override
             public void onError(Throwable error) {
+                if (!terminated) stream.cancel(error);
                 terminated = true;
-                // Клиент прервал поток.
-                // Уже записанные точки остаются в БД.
             }
 
             @Override
@@ -164,8 +89,13 @@ public final class TimeSeriesServiceImpl
                 }
 
                 terminated = true;
-                responseObserver.onNext(counters.toResponse());
-                responseObserver.onCompleted();
+                try {
+                    responseObserver.onNext(stream.finish());
+                    responseObserver.onCompleted();
+                } catch (RuntimeException e) {
+                    stream.cancel(e);
+                    responseObserver.onError(GrpcErrors.toStatus(e));
+                }
             }
         };
     }
@@ -234,23 +164,30 @@ public final class TimeSeriesServiceImpl
     }
 
     @Override
-    public void flush(
-            org.tsdb.proto.Empty request,
-            StreamObserver<org.tsdb.proto.Empty> responseObserver) {
-
-        try {
-            db.flush();
-
-            responseObserver.onNext(
-                    org.tsdb.proto.Empty.getDefaultInstance()
-            );
-            responseObserver.onCompleted();
-
-        } catch (RuntimeException e) {
-            responseObserver.onError(GrpcErrors.toStatus(e));
-        }
+    public void flush(Empty request, StreamObserver<Empty> response) {
+        admin(db::flush, response);
     }
 
+    @Override
+    public void compact(Empty request, StreamObserver<Empty> response) {
+        admin(db::compact, response);
+    }
+
+    @Override
+    public void deleteBefore(DeleteBeforeRequest request, StreamObserver<Empty> response) {
+        admin(() -> db.deleteBefore(request.getTimestampMs()), response);
+    }
+
+    private void admin(Runnable operation, StreamObserver<Empty> response) {
+        try {
+            writes.requireLeader();
+            operation.run();
+            response.onNext(Empty.getDefaultInstance());
+            response.onCompleted();
+        } catch (RuntimeException e) {
+            response.onError(GrpcErrors.toStatus(e));
+        }
+    }
 
     @Override
     public void getStats(

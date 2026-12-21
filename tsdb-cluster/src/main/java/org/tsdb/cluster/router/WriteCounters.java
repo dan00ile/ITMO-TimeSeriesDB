@@ -1,12 +1,12 @@
 
-package org.tsdb.server;
+package org.tsdb.cluster.router;
 
 import org.tsdb.proto.WriteResponse;
 
 import java.util.ArrayList;
 import java.util.List;
 
-final class WriteCounters {
+public final class WriteCounters {
 
     private static final int MAX_ERRORS = 10;
 
@@ -15,11 +15,11 @@ final class WriteCounters {
 
     private final List<String> errors = new ArrayList<>();
 
-    void accepted() {
+    public void accepted() {
         accepted++;
     }
 
-    void rejected(String message) {
+    public void rejected(String message) {
         rejected++;
 
         if (errors.size() < MAX_ERRORS) {
@@ -27,7 +27,16 @@ final class WriteCounters {
         }
     }
 
-    WriteResponse toResponse() {
+    void add(WriteResponse response) {
+        accepted += response.getAccepted();
+        rejected += response.getRejected();
+        for (String error : response.getErrorsList()) {
+            if (errors.size() == MAX_ERRORS) break;
+            errors.add(error);
+        }
+    }
+
+    public WriteResponse toResponse() {
         return WriteResponse.newBuilder()
                 .setAccepted(accepted)
                 .setRejected(rejected)
